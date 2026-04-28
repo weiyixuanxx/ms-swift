@@ -21,10 +21,11 @@ class ChatmlTemplateMeta(TemplateMeta):
 
 @dataclass
 class EmptyTemplateMeta(TemplateMeta):
+    suffix: Prompt = field(default_factory=lambda: [''])
     prefix: Prompt = field(default_factory=list)
     prompt: Prompt = field(default_factory=lambda: ['{{QUERY}}'])
     chat_sep: Optional[Prompt] = None
-    auto_add_bos: bool = True
+    auto_add_bos: bool = False
 
 
 register_template(ChatmlTemplateMeta(LLMTemplateType.chatml))

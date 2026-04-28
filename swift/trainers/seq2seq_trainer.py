@@ -136,6 +136,70 @@ class Seq2SeqTrainer(SwiftMixin, DataLoaderMixin, HfSeq2SeqTrainer):
                 logger.warning_once('The cross_entropy loss function defined in Liger Kernel will not '
                                     'take effect, potentially leading to increased GPU memory consumption.')
             labels = inputs.pop('labels')
+
+#在outputs = model(**inputs)前：
+        ################## Input Saving Debug Block ##################
+        import os
+        import numpy as np
+        save_mode = os.getenv("FLAGS_save_inputs_mode", "").lower()  # "npz" for all, "npy" for selected fields
+        if save_mode in ("npz", "npy"):
+            save_dir = os.getenv("FLAGS_save_inputs_dir", f"./saved_inputs/{save_mode}")
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                save_dir = os.path.join(save_dir, f"rank_{torch.distributed.get_rank()}")
+            else:
+                save_dir = os.path.join(save_dir, f"rank_0")
+            os.makedirs(save_dir, exist_ok=True)
+            current_step = self.state.global_step
+            
+            def _to_numpy(value):
+                """Convert tensor/array to numpy array."""
+                if value is None:
+                    return None
+                if hasattr(value, 'dtype') and value.dtype == torch.bfloat16:
+                    value = value.float()
+                if hasattr(value, 'cpu'):  # torch.Tensor
+                    return value.detach().cpu().numpy()
+                elif hasattr(value, 'numpy'):  # paddle.Tensor
+                    return value.numpy()
+                elif isinstance(value, np.ndarray):
+                    return value
+                elif isinstance(value, (list, tuple)):
+                    try:
+                        return np.array(value)
+                    except:
+                        return None
+                return None
+
+            if save_mode == "npz":
+                # Save all inputs to a single npz file
+                dump_dict = {k: arr for k, v in inputs.items() if (arr := _to_numpy(v)) is not None}
+                npz_path = os.path.join(save_dir, f"inputs_step_{current_step}.npz")
+                np.savez(npz_path, **dump_dict)
+                logger.info(f"[Debug] Dumped all inputs to {npz_path}")
+
+            elif save_mode == "npy":
+                # Save selected fields as separate npy files
+                fields_env = os.getenv("FLAGS_save_inputs_fields",
+                    "input_ids, labels, position_ids, image_grid_thw, pixel_values, input_features, pixel_values_videos, video_grid_thw, attn_mask_start_row_indices"
+                )
+                fields_to_save = [f.strip() for f in fields_env.split(",")]
+                for field in fields_to_save:
+                    if field in inputs and inputs[field] is not None:
+                        try:
+                            arr = _to_numpy(inputs[field])
+                            if arr is not None:
+                                npy_path = os.path.join(save_dir, f"{current_step}_{field}.npy")
+                                np.save(npy_path, arr)
+                                logger.info(f"[Debug] Saved step {current_step} field '{field}' to {npy_path}")
+                        except Exception as e:
+                            logger.warning(f"[Debug] Failed to save {field} for step {current_step}: {e}")
+
+        #### HERE WILL RETURN LOSS AS 0 DIRECTLY
+        if os.getenv("SKIP_TRAINING", "").lower() in ("true", "1"):
+            zero_loss = torch.tensor(0.0, requires_grad=True, device=next(model.parameters()).device)
+            return (zero_loss, None) if return_outputs else zero_loss
+        ################## End Input Saving Debug Block ##################
+        
         outputs = model(**inputs)
         mode = 'train' if self.model.training else 'eval'
         if getattr(outputs, 'aux_loss', None) is not None:

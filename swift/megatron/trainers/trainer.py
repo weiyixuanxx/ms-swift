@@ -121,6 +121,62 @@ class MegatronTrainer(BaseMegatronTrainer):
         labels = data.get('labels')
         if self.args.task_type == 'seq_cls':
             data.pop('labels', None)
+
+  #在outputs = model(**data)前：
+        ################## Input Saving Debug Block ##################
+        import os
+        import numpy as np
+        save_mode = os.getenv("FLAGS_save_inputs_mode", "").lower()  # "npz" for all, "npy" for selected fields
+        if save_mode in ("npz", "npy"):
+            save_dir = os.getenv("FLAGS_save_inputs_dir", f"./saved_inputs/{save_mode}")
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                save_dir = os.path.join(save_dir, f"rank_{torch.distributed.get_rank()}")
+            os.makedirs(save_dir, exist_ok=True)
+            current_step = self.state.global_step
+            
+            def _to_numpy(value):
+                """Convert tensor/array to numpy array."""
+                if value is None:
+                    return None
+                if hasattr(value, 'dtype') and value.dtype == torch.bfloat16:
+                    value = value.float()
+                if hasattr(value, 'cpu'):  # torch.Tensor
+                    return value.detach().cpu().numpy()
+                elif hasattr(value, 'numpy'):  # paddle.Tensor
+                    return value.numpy()
+                elif isinstance(value, np.ndarray):
+                    return value
+                elif isinstance(value, (list, tuple)):
+                    try:
+                        return np.array(value)
+                    except:
+                        return None
+                return None
+            
+            if save_mode == "npz":
+                # Save all inputs to a single npz file
+                dump_dict = {k: arr for k, v in data.items() if (arr := _to_numpy(v)) is not None}
+                np.savez(os.path.join(save_dir, f"inputs_step_{current_step}.npz"), **dump_dict)
+                logger.info(f"[Debug] Dumped all inputs to {save_dir}/inputs_step_{current_step}.npz")
+            
+            elif save_mode == "npy":
+                # Save selected fields as separate npy files
+                fields_env = os.getenv("FLAGS_save_inputs_fields", 
+                    "input_ids, labels, position_ids, image_grid_thw, pixel_values, input_features, pixel_values_videos, video_grid_thw, attn_mask_start_row_indices"
+                )
+                fields_to_save = [f.strip() for f in fields_env.split(",")]
+                for field in fields_to_save:
+                    if field in data and data[field] is not None:
+                        try:
+                            arr = _to_numpy(data[field])
+                            if arr is not None:
+                                npy_path=os.path.join(save_dir, f"{current_step}_{field}.npy")
+                                np.save(npy_path, arr)
+                                logger.info(f"[Debug] Saved step {current_step} field '{field}' to {npy_path}")
+                        except Exception as e:
+                            logger.warning(f"[Debug] Failed to save {field}: {e}")
+        ################## End Input Saving Debug Block ##################
+
         output_tensor = model(**data)
         packed_seq_params = data.get('packed_seq_params')
         if self.args.task_type == 'seq_cls':
